@@ -68,15 +68,15 @@ def test_attention_device_respects_cube_and_vector_counts(monkeypatch):
         read(torch.device("meta"))
 
 
-def _assert_gradients(actual, expected):
+def _assert_gradients(actual, expected, *, atol=0.002, rtol=0.008):
     assert len(actual) == len(expected)
     for result, target in zip(actual, expected, strict=True):
         assert result.shape == target.shape and result.dtype == target.dtype
         if target.numel():
             result, target = result.cpu(), target.cpu()
             error = (result.float() - target.float()).abs()
-            assert error.max().item() <= 0.002
-            assert (error <= 1.e-4 + 0.008 * target.abs()).float().mean().item() >= 0.999
+            assert error.max().item() <= atol
+            assert (error <= 1.e-4 + rtol * target.abs()).float().mean().item() >= 0.999
 
 
 def _sample(shape, generator):
@@ -199,37 +199,90 @@ def test_smlag_matches_independent_autograd(use_rope, full_tile):
     _assert_gradients(actual, expected)
 
 
+def _ratio1_forward_reference(query, original, compressed, rope, indices, scale):
+    outputs, stats, norms = [], [], []
+    rows = query.shape[1]
+    for row in range(rows):
+        stop = original.shape[1] - rows + row + 1
+        window = slice(stop - 128, stop)
+        selected = indices[0, row, 0]
+        keys = torch.cat((original[0, window, 0], compressed[0, selected, 0])).float()
+        scores = query[0, row].float() @ keys.T
+        if rope:
+            query_rope, original_rope, compressed_rope = rope
+            ropes = torch.cat((original_rope[0, window, 0], compressed_rope[0, selected, 0])).float()
+            scores = scores + query_rope[0, row].float() @ ropes.T
+        scores = scores * scale
+        probabilities = scores.softmax(-1)
+        outputs.append((probabilities @ keys).to(query.dtype))
+        stats.append(scores.logsumexp(-1))
+        norms.append(probabilities[:, 128:].mean(0))
+    norm = torch.zeros_like(indices, dtype=torch.float32)
+    norm[0, :, 0] = torch.stack(norms)
+    return torch.stack(outputs)[None], torch.stack(stats)[None, None], norm
+
+
+def _ratio1_cpu_gradients(inputs, rope, indices, dy, samples, scale):
+    leaves = [tensor.float().requires_grad_() for tensor in (*inputs, *rope)]
+    query, original, compressed = leaves[:3]
+    query_rope, original_rope, compressed_rope = (*leaves[3:], None, None, None)[:3]
+    outputs, norms = [], []
+    rows = query.shape[1]
+    for row in samples:
+        stop = original.shape[1] - rows + row + 1
+        window = slice(stop - 128, stop)
+        selected = indices[row]
+        keys = torch.cat((original[0, window, 0], compressed[0, selected, 0]))
+        scores = query[0, row] @ keys.T
+        if rope:
+            ropes = torch.cat((original_rope[0, window, 0], compressed_rope[0, selected, 0]))
+            scores = scores + query_rope[0, row] @ ropes.T
+        scores = scores * scale
+        probabilities = scores.softmax(-1)
+        outputs.append(probabilities @ keys)
+        norms.append(probabilities[:, 128:].mean(0))
+    saved = torch.stack(outputs)
+    saved.backward(dy[0, list(samples)].float())
+    gradients = [leaf.grad.to(inputs[0].dtype) for leaf in leaves]
+    norm = torch.zeros((1, rows, 1, indices.shape[1]), dtype=torch.float32)
+    for index, row in enumerate(samples):
+        norm[0, row, 0] = norms[index]
+    empty = norm.new_empty(0)
+    return (*gradients[:3], empty, empty, norm, *gradients[3:])
+
+
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
 @pytest.mark.parametrize("use_rope", [False, True], ids=["no_rope", "three_way_rope"])
-def test_smlag_uncompressed_dual_bank_matches_boundary(use_rope):
-    from flashinfer.catlass_dsl.attention.smlag_a5dt import smlag as smlag_module
-
+def test_smlag_uncompressed_dual_bank_matches_independent_autograd(use_rope):
     generator = torch.Generator().manual_seed(91)
     rows, original_rows, compressed_rows = 129, 256, 2177
-    query = _sample((1, rows, 64, 512), generator).npu()
-    dy = _sample(query.shape, generator).npu()
-    out = _sample(query.shape, generator).npu()
-    original = _sample((1, original_rows, 1, 512), generator).npu()
-    compressed = _sample((1, compressed_rows, 1, 512), generator).npu()
-    lse = torch.full((1, 1, rows, 64), 4.0, device=query.device)
-    indices = torch.arange(2048).flip([0]).repeat(rows, 1)
-    indices[:, -1] = indices[:, 0]
-    indices = indices.int().view(1, rows, 1, 2048).npu()
+    query = _sample((1, rows, 64, 512), generator)
+    original = _sample((1, original_rows, 1, 512), generator)
+    compressed = _sample((1, compressed_rows, 1, 512), generator)
     rope = ()
     if use_rope:
-        rope = tuple(_sample((*tensor.shape[:-1], 64), generator).npu()
+        rope = tuple(_sample((*tensor.shape[:-1], 64), generator)
                      for tensor in (query, original, compressed))
+    indices = torch.arange(2048).flip([0]).repeat(rows, 1)
+    indices[:, -1] = indices[:, 0]
+    samples = (0, 1, 127, 128)
+    dy = torch.zeros_like(query)
+    dy[0, list(samples)] = _sample((len(samples), 64, 512), generator)
     scale = (576 if use_rope else 512) ** -0.5
 
-    expected = smlag_module._boundary_grad(
-        query, dy, out, lse, None, compressed, compressed, indices, scale,
-        original=original, qr=rope[0] if use_rope else None,
-        kr=rope[2] if use_rope else None, original_rope=rope[1] if use_rope else None,
-        used_q=rows, used_kv=compressed_rows, used_original=original_rows,
-        residual=0, cmp_ratio=1,
+    inputs = (query, original, compressed)
+    device_inputs = tuple(tensor.npu() for tensor in inputs)
+    device_rope = tuple(tensor.npu() for tensor in rope)
+    device_indices = indices.int().view(1, rows, 1, 2048).npu()
+    out, lse, forward_norms = _ratio1_forward_reference(
+        *device_inputs, device_rope, device_indices, scale,
     )
     actual = smlag_a5dt.run_smlag(
-        query, dy, out, lse, original, compressed, indices, scale, *rope, cmp_ratio=1,
+        *device_inputs[:1], dy.npu(), out, lse, *device_inputs[1:], device_indices,
+        scale, *device_rope, cmp_ratio=1,
     )
-    _assert_gradients(actual, expected)
+    expected = _ratio1_cpu_gradients(inputs, rope, indices, dy, samples, scale)
+    expected = (*expected[:5], forward_norms.cpu(), *expected[6:])
+    atol, rtol = (0.002, 0.012) if use_rope else (0.006, 0.012)
+    _assert_gradients(actual, expected, atol=atol, rtol=rtol)

@@ -201,7 +201,7 @@ def _smlag_rope_full(query, dy, out, lse, original, compressed, indices, scale,
             dcmp_rope.view(-1, rope_dim), norms.view(rows, topk), status,
         ), (tla.Int32(first_visible), tla.Float32(scale)),
            constants=(capabilities.l2_bytes, resident_blocks, prefix_rows, window_pad),
-           blocks=min(rows, resident_blocks))
+           blocks=min(rows - prefix_rows, resident_blocks))
     if status[prefix_rows:].cpu().amin().item() < 0:
         if fused_prefix:
             raise ValueError("active sparse index is outside its query's visible KV range")
